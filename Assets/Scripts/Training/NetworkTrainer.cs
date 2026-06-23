@@ -10,6 +10,9 @@ public class NetworkTrainer : MonoBehaviour
 	public string networkSaveName = "TestNetwork";
 	[Range(0, 1)] public float trainingSplit = 0.8f;
 
+	[Tooltip("Run the entire training pipeline on the GPU via compute shaders (float32). Leave off for the original CPU implementation.")]
+	public bool useGPU = false;
+
 	public HyperParameters hyperParameters;
 
 	[Space()]
@@ -23,6 +26,7 @@ public class NetworkTrainer : MonoBehaviour
 
 	// State
 	public NeuralNetwork neuralNetwork { get; private set; }
+	NeuralNetworkGPU neuralNetworkGPU;
 	bool trainingActive;
 	int batchIndex;
 	double currentLearnRate;
@@ -50,11 +54,26 @@ public class NetworkTrainer : MonoBehaviour
 			LoadData();
 		}
 
-		neuralNetwork = new NeuralNetwork(hyperParameters.layerSizes);
-		var activation = Activation.GetActivationFromType(hyperParameters.activationType);
-		var outputLayerActivation = Activation.GetActivationFromType(hyperParameters.outputActivationType);
-		neuralNetwork.SetActivationFunction(activation, outputLayerActivation);
-		neuralNetwork.SetCostFunction(Cost.GetCostFromType(hyperParameters.costType));
+		if (useGPU)
+		{
+			neuralNetworkGPU?.Dispose();
+			neuralNetworkGPU = new NeuralNetworkGPU(
+				hyperParameters.layerSizes,
+				hyperParameters.minibatchSize,
+				hyperParameters.activationType,
+				hyperParameters.outputActivationType,
+				hyperParameters.costType);
+			// Keep the public CPU network non-null and in sync for displays / save / evaluate
+			neuralNetwork = neuralNetworkGPU.SyncToCpuNetwork();
+		}
+		else
+		{
+			neuralNetwork = new NeuralNetwork(hyperParameters.layerSizes);
+			var activation = Activation.GetActivationFromType(hyperParameters.activationType);
+			var outputLayerActivation = Activation.GetActivationFromType(hyperParameters.outputActivationType);
+			neuralNetwork.SetActivationFunction(activation, outputLayerActivation);
+			neuralNetwork.SetCostFunction(Cost.GetCostFromType(hyperParameters.costType));
+		}
 
 		sessionInfo = new TrainingSessionInfo(trainingBatches.Length);
 		sessionInfo.StartTimer();
@@ -83,7 +102,14 @@ public class NetworkTrainer : MonoBehaviour
 
 		while (sw.ElapsedMilliseconds < 16)
 		{
-			neuralNetwork.Learn(trainingBatches[batchIndex].data, currentLearnRate, hyperParameters.regularization, hyperParameters.momentum);
+			if (useGPU)
+			{
+				neuralNetworkGPU.Learn(trainingBatches[batchIndex].data, currentLearnRate, hyperParameters.regularization, hyperParameters.momentum);
+			}
+			else
+			{
+				neuralNetwork.Learn(trainingBatches[batchIndex].data, currentLearnRate, hyperParameters.regularization, hyperParameters.momentum);
+			}
 			sessionInfo.BatchCompleted();
 			batchIndex++;
 
@@ -113,6 +139,7 @@ public class NetworkTrainer : MonoBehaviour
 
 	public void Save()
 	{
+		SyncIfGPU();
 		string path = System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "Assets", networkSaveName + ".json");
 		NetworkSaveData.SaveToFile(neuralNetwork, path);
 		Debug.Log("Saved network to: " + path);
@@ -120,14 +147,34 @@ public class NetworkTrainer : MonoBehaviour
 
 	public void Save(string path, string fileName)
 	{
+		SyncIfGPU();
 		string fullPath = System.IO.Path.Combine(path, fileName + ".json");
 		NetworkSaveData.SaveToFile(neuralNetwork, fullPath);
 	}
 
+	// In GPU mode the weights live on the GPU; pull them back into the CPU network first.
+	void SyncIfGPU()
+	{
+		if (useGPU && neuralNetworkGPU != null)
+		{
+			neuralNetwork = neuralNetworkGPU.SyncToCpuNetwork();
+		}
+	}
+
 	public EvaluationData Evaluate(bool useValidationSet = true)
 	{
+		if (useGPU && neuralNetworkGPU != null)
+		{
+			neuralNetwork = neuralNetworkGPU.SyncToCpuNetwork();
+		}
 		var data = (useValidationSet) ? validationData : trainingData;
 		return NetworkEvaluator.Evaluate(neuralNetwork, data);
+	}
+
+	void OnDestroy()
+	{
+		neuralNetworkGPU?.Dispose();
+		neuralNetworkGPU = null;
 	}
 
 }

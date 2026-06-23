@@ -1,0 +1,258 @@
+// GPU implementation of the fully-connected neural network training pipeline.
+// Mirrors the CPU code in Layer.cs / NeuralNetwork.cs exactly (in float32 precision).
+//
+// Layout conventions (must match CPU GetWeight / GetFlatWeightIndex):
+//   weight[nodeOut * numNodesIn + nodeIn]
+// Per-batch buffers are laid out as [sample * numNodes + node].
+// The whole minibatch is processed in parallel.
+
+#pragma kernel ForwardWeighted
+#pragma kernel ActivateLayer
+#pragma kernel BackpropOutput
+#pragma kernel BackpropHidden
+#pragma kernel GradientWeights
+#pragma kernel GradientBiases
+#pragma kernel ApplyWeights
+#pragma kernel ApplyBiases
+
+// ---- Activation / Cost type ids (match the C# enums) ----
+// Activation: 0 Sigmoid, 1 TanH, 2 ReLU, 3 SiLU, 4 Softmax
+// Cost:       0 MeanSquaredError, 1 CrossEntropy
+
+// ---- Uniforms (set per dispatch) ----
+uint numNodesIn;
+uint numNodesOut;
+uint batchSize;
+uint activationType;
+uint costType;
+uint nextNumNodesOut;   // for hidden backprop: number of nodes in the next layer
+
+float learnRate;        // already divided by batch size on the CPU side
+float regularization;
+float momentum;
+float weightDecay;      // 1 - regularization * learnRate
+
+// ---- Buffers ----
+RWStructuredBuffer<float> Weights;
+RWStructuredBuffer<float> Biases;
+RWStructuredBuffer<float> GradientW;
+RWStructuredBuffer<float> GradientB;
+RWStructuredBuffer<float> WeightVelocities;
+RWStructuredBuffer<float> BiasVelocities;
+
+RWStructuredBuffer<float> LayerInput;     // [batch * numNodesIn]   activations from prev layer (or network input)
+RWStructuredBuffer<float> WeightedInputs; // [batch * numNodesOut]
+RWStructuredBuffer<float> Activations;    // [batch * numNodesOut]
+RWStructuredBuffer<float> NodeValues;     // [batch * numNodesOut]
+RWStructuredBuffer<float> Expected;       // [batch * numNodesOut]   output layer only
+
+// For hidden backprop we read the NEXT layer's weights & node values
+RWStructuredBuffer<float> NextWeights;
+RWStructuredBuffer<float> NextNodeValues; // [batch * nextNumNodesOut]
+
+// ----------------- helpers -----------------
+
+float ActivateValue(uint sample, uint node)
+{
+	uint idx = sample * numNodesOut + node;
+	float z = WeightedInputs[idx];
+
+	if (activationType == 0) // Sigmoid
+	{
+		return 1.0 / (1.0 + exp(-z));
+	}
+	else if (activationType == 1) // TanH
+	{
+		float e2 = exp(2.0 * z);
+		return (e2 - 1.0) / (e2 + 1.0);
+	}
+	else if (activationType == 2) // ReLU
+	{
+		return max(0.0, z);
+	}
+	else if (activationType == 3) // SiLU
+	{
+		return z / (1.0 + exp(-z));
+	}
+	else // Softmax (4)
+	{
+		float expSum = 0.0;
+		for (uint i = 0; i < numNodesOut; i++)
+		{
+			expSum += exp(WeightedInputs[sample * numNodesOut + i]);
+		}
+		return exp(z) / expSum;
+	}
+}
+
+float ActivationDerivative(uint sample, uint node)
+{
+	uint idx = sample * numNodesOut + node;
+	float z = WeightedInputs[idx];
+
+	if (activationType == 0) // Sigmoid
+	{
+		float a = 1.0 / (1.0 + exp(-z));
+		return a * (1.0 - a);
+	}
+	else if (activationType == 1) // TanH
+	{
+		float e2 = exp(2.0 * z);
+		float t = (e2 - 1.0) / (e2 + 1.0);
+		return 1.0 - t * t;
+	}
+	else if (activationType == 2) // ReLU
+	{
+		return (z > 0.0) ? 1.0 : 0.0;
+	}
+	else if (activationType == 3) // SiLU
+	{
+		float sig = 1.0 / (1.0 + exp(-z));
+		return z * sig * (1.0 - sig) + sig;
+	}
+	else // Softmax (4) - diagonal term, matches CPU
+	{
+		float expSum = 0.0;
+		for (uint i = 0; i < numNodesOut; i++)
+		{
+			expSum += exp(WeightedInputs[sample * numNodesOut + i]);
+		}
+		float ex = exp(z);
+		return (ex * expSum - ex * ex) / (expSum * expSum);
+	}
+}
+
+float CostDerivative(float predicted, float expected)
+{
+	if (costType == 0) // MeanSquaredError
+	{
+		return predicted - expected;
+	}
+	else // CrossEntropy
+	{
+		float x = predicted;
+		float y = expected;
+		if (x == 0.0 || x == 1.0) return 0.0;
+		return (-x + y) / (x * (x - 1.0));
+	}
+}
+
+// ----------------- kernels -----------------
+
+// weightedInput = bias + sum_in(input * weight)
+[numthreads(8, 8, 1)]
+void ForwardWeighted(uint3 id : SV_DispatchThreadID)
+{
+	uint node = id.x;     // nodeOut
+	uint sample = id.y;
+	if (node >= numNodesOut || sample >= batchSize) return;
+
+	float weightedInput = Biases[node];
+	uint inBase = sample * numNodesIn;
+	uint wBase = node * numNodesIn;
+	for (uint nodeIn = 0; nodeIn < numNodesIn; nodeIn++)
+	{
+		weightedInput += LayerInput[inBase + nodeIn] * Weights[wBase + nodeIn];
+	}
+	WeightedInputs[sample * numNodesOut + node] = weightedInput;
+}
+
+[numthreads(8, 8, 1)]
+void ActivateLayer(uint3 id : SV_DispatchThreadID)
+{
+	uint node = id.x;
+	uint sample = id.y;
+	if (node >= numNodesOut || sample >= batchSize) return;
+
+	Activations[sample * numNodesOut + node] = ActivateValue(sample, node);
+}
+
+// Output layer node values: costDerivative * activationDerivative
+[numthreads(8, 8, 1)]
+void BackpropOutput(uint3 id : SV_DispatchThreadID)
+{
+	uint node = id.x;
+	uint sample = id.y;
+	if (node >= numNodesOut || sample >= batchSize) return;
+
+	uint idx = sample * numNodesOut + node;
+	float costDeriv = CostDerivative(Activations[idx], Expected[idx]);
+	float actDeriv = ActivationDerivative(sample, node);
+	NodeValues[idx] = costDeriv * actDeriv;
+}
+
+// Hidden layer node values
+// newNodeValue = sum_oldNode( nextWeight[oldNode * numNodesOut + newNode] * nextNodeValue ) * actDeriv
+[numthreads(8, 8, 1)]
+void BackpropHidden(uint3 id : SV_DispatchThreadID)
+{
+	uint newNode = id.x;
+	uint sample = id.y;
+	if (newNode >= numNodesOut || sample >= batchSize) return;
+
+	float newNodeValue = 0.0;
+	uint nvBase = sample * nextNumNodesOut;
+	for (uint oldNode = 0; oldNode < nextNumNodesOut; oldNode++)
+	{
+		float w = NextWeights[oldNode * numNodesOut + newNode];
+		newNodeValue += w * NextNodeValues[nvBase + oldNode];
+	}
+	newNodeValue *= ActivationDerivative(sample, newNode);
+	NodeValues[sample * numNodesOut + newNode] = newNodeValue;
+}
+
+// Cost gradient w.r.t. each weight, summed over the batch (matches CPU accumulation)
+[numthreads(8, 8, 1)]
+void GradientWeights(uint3 id : SV_DispatchThreadID)
+{
+	uint nodeIn = id.x;
+	uint nodeOut = id.y;
+	if (nodeIn >= numNodesIn || nodeOut >= numNodesOut) return;
+
+	float grad = 0.0;
+	for (uint sample = 0; sample < batchSize; sample++)
+	{
+		float nodeValue = NodeValues[sample * numNodesOut + nodeOut];
+		float input = LayerInput[sample * numNodesIn + nodeIn];
+		grad += input * nodeValue;
+	}
+	GradientW[nodeOut * numNodesIn + nodeIn] = grad;
+}
+
+// Cost gradient w.r.t. each bias, summed over the batch
+[numthreads(64, 1, 1)]
+void GradientBiases(uint3 id : SV_DispatchThreadID)
+{
+	uint nodeOut = id.x;
+	if (nodeOut >= numNodesOut) return;
+
+	float grad = 0.0;
+	for (uint sample = 0; sample < batchSize; sample++)
+	{
+		grad += NodeValues[sample * numNodesOut + nodeOut];
+	}
+	GradientB[nodeOut] = grad;
+}
+
+// w = w * weightDecay + velocity ; velocity = velocity*momentum - grad*learnRate
+[numthreads(64, 1, 1)]
+void ApplyWeights(uint3 id : SV_DispatchThreadID)
+{
+	uint i = id.x;
+	if (i >= numNodesIn * numNodesOut) return;
+
+	float velocity = WeightVelocities[i] * momentum - GradientW[i] * learnRate;
+	WeightVelocities[i] = velocity;
+	Weights[i] = Weights[i] * weightDecay + velocity;
+}
+
+[numthreads(64, 1, 1)]
+void ApplyBiases(uint3 id : SV_DispatchThreadID)
+{
+	uint i = id.x;
+	if (i >= numNodesOut) return;
+
+	float velocity = BiasVelocities[i] * momentum - GradientB[i] * learnRate;
+	BiasVelocities[i] = velocity;
+	Biases[i] += velocity;
+}
