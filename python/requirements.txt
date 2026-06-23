@@ -1,0 +1,5 @@
+# Install PyTorch with CUDA separately if needed:
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu124
+# (your environment already has torch 2.4.1+cu124)
+torch>=2.0
+torchvision>=0.15
