@@ -1,0 +1,195 @@
+#pragma kernel ForwardLayer
+#pragma kernel ApplySoftmax
+#pragma kernel BackpropOutputLayer
+#pragma kernel BackpropHiddenLayer
+#pragma kernel AccumulateGradients
+#pragma kernel ApplyGradients
+
+// Must match GPUNeuralNetwork.cs constants
+#define SIGMOID  0
+#define TANH     1
+#define RELU     2
+#define SILU     3
+#define SOFTMAX  4
+
+#define COST_MSE  0
+#define COST_CE   1
+
+// ─── Buffers (all RW so they can be read or written across different kernels) ─
+RWStructuredBuffer<float> _Inputs;            // [batchSize * numIn]
+RWStructuredBuffer<float> _Weights;           // [numOut * numIn]
+RWStructuredBuffer<float> _Biases;            // [numOut]
+RWStructuredBuffer<float> _WeightedInputs;    // [batchSize * numOut]
+RWStructuredBuffer<float> _Activations;       // [batchSize * numOut]
+RWStructuredBuffer<float> _NodeValues;        // [batchSize * numOut]
+RWStructuredBuffer<float> _NextWeights;       // [numNext * numOut]  (next layer, for hidden backprop)
+RWStructuredBuffer<float> _NextNodeValues;    // [batchSize * numNext]
+RWStructuredBuffer<float> _ExpectedOutputs;   // [batchSize * numOut]
+RWStructuredBuffer<float> _CostGradientW;     // [numOut * numIn]
+RWStructuredBuffer<float> _CostGradientB;     // [numOut]
+RWStructuredBuffer<float> _WeightVelocities;  // [numOut * numIn]
+RWStructuredBuffer<float> _BiasVelocities;    // [numOut]
+
+// ─── Scalar parameters ────────────────────────────────────────────────────────
+int   _NumIn;
+int   _NumOut;
+int   _NumNext;
+int   _BatchSize;
+int   _ActivationType;
+int   _CostType;
+float _LearnRate;
+float _Regularization;
+float _Momentum;
+
+// ─── Helpers ──────────────────────────────────────────────────────────────────
+
+float Activate(float x, int type)
+{
+    if (type == SIGMOID) return 1.0 / (1.0 + exp(-x));
+    if (type == RELU)    return max(0.0f, x);
+    if (type == TANH)    return tanh(x);
+    if (type == SILU)    return x / (1.0 + exp(-x));
+    return x; // SOFTMAX is handled by a separate kernel
+}
+
+float ActivateDerivative(float wi, float act, int type)
+{
+    if (type == SIGMOID) { float a = 1.0/(1.0+exp(-wi)); return a*(1.0-a); }
+    if (type == RELU)    return (wi > 0.0f) ? 1.0f : 0.0f;
+    if (type == TANH)    { float t = tanh(wi); return 1.0-t*t; }
+    if (type == SILU)    { float s = 1.0/(1.0+exp(-wi)); return wi*s*(1.0-s)+s; }
+    if (type == SOFTMAX) return act * (1.0 - act); // diagonal of Jacobian
+    return 1.0;
+}
+
+float CostDerivative(float pred, float exp_, int type)
+{
+    if (type == COST_MSE) return pred - exp_;
+    if (type == COST_CE)
+    {
+        if (pred <= 0.0f || pred >= 1.0f) return 0.0f;
+        return (-pred + exp_) / (pred * (pred - 1.0));
+    }
+    return 0.0;
+}
+
+// ─── Kernels ──────────────────────────────────────────────────────────────────
+
+// One thread per (sample, outputNode): compute weighted inputs + non-Softmax activations.
+[numthreads(8, 8, 1)]
+void ForwardLayer(uint3 id : SV_DispatchThreadID)
+{
+    int sample  = (int)id.x;
+    int nodeOut = (int)id.y;
+    if (sample >= _BatchSize || nodeOut >= _NumOut) return;
+
+    float wi    = _Biases[nodeOut];
+    int wBase   = nodeOut * _NumIn;
+    int iBase   = sample  * _NumIn;
+    for (int nodeIn = 0; nodeIn < _NumIn; nodeIn++)
+        wi += _Inputs[iBase + nodeIn] * _Weights[wBase + nodeIn];
+
+    int idx = sample * _NumOut + nodeOut;
+    _WeightedInputs[idx] = wi;
+    if (_ActivationType != SOFTMAX)
+        _Activations[idx] = Activate(wi, _ActivationType);
+}
+
+// One thread per sample: compute Softmax over all output nodes for that sample.
+[numthreads(64, 1, 1)]
+void ApplySoftmax(uint3 id : SV_DispatchThreadID)
+{
+    int sample = (int)id.x;
+    if (sample >= _BatchSize) return;
+
+    int base_ = sample * _NumOut;
+    float expSum = 0.0;
+    for (int i = 0; i < _NumOut; i++)
+        expSum += exp(_WeightedInputs[base_ + i]);
+
+    for (int i = 0; i < _NumOut; i++)
+        _Activations[base_ + i] = exp(_WeightedInputs[base_ + i]) / expSum;
+}
+
+// One thread per (sample, outputNode): output-layer node values for backprop.
+[numthreads(8, 8, 1)]
+void BackpropOutputLayer(uint3 id : SV_DispatchThreadID)
+{
+    int sample  = (int)id.x;
+    int nodeOut = (int)id.y;
+    if (sample >= _BatchSize || nodeOut >= _NumOut) return;
+
+    int   idx  = sample * _NumOut + nodeOut;
+    float a    = _Activations[idx];
+    float wi   = _WeightedInputs[idx];
+    float exp_ = _ExpectedOutputs[sample * _NumOut + nodeOut];
+
+    _NodeValues[idx] = CostDerivative(a, exp_, _CostType) * ActivateDerivative(wi, a, _ActivationType);
+}
+
+// One thread per (sample, nodeIdx): hidden-layer node values via next-layer weights.
+// _NumOut  = this layer's output count  (= next layer's numIn)
+// _NumNext = next layer's output count
+[numthreads(8, 8, 1)]
+void BackpropHiddenLayer(uint3 id : SV_DispatchThreadID)
+{
+    int sample  = (int)id.x;
+    int nodeIdx = (int)id.y;
+    if (sample >= _BatchSize || nodeIdx >= _NumOut) return;
+
+    float val = 0.0;
+    for (int nxt = 0; nxt < _NumNext; nxt++)
+        val += _NextWeights[nxt * _NumOut + nodeIdx] * _NextNodeValues[sample * _NumNext + nxt];
+
+    int idx    = sample * _NumOut + nodeIdx;
+    _NodeValues[idx] = val * ActivateDerivative(_WeightedInputs[idx], _Activations[idx], _ActivationType);
+}
+
+// One thread per (nodeIn, nodeOut): accumulate weight & bias gradients over the batch.
+// Thread (0, nodeOut) also accumulates the bias gradient for nodeOut.
+[numthreads(8, 8, 1)]
+void AccumulateGradients(uint3 id : SV_DispatchThreadID)
+{
+    int nodeIn  = (int)id.x;
+    int nodeOut = (int)id.y;
+    if (nodeIn >= _NumIn || nodeOut >= _NumOut) return;
+
+    float gradW = 0.0;
+    for (int s = 0; s < _BatchSize; s++)
+        gradW += _Inputs[s * _NumIn + nodeIn] * _NodeValues[s * _NumOut + nodeOut];
+    _CostGradientW[nodeOut * _NumIn + nodeIn] += gradW;
+
+    if (nodeIn == 0)
+    {
+        float gradB = 0.0;
+        for (int s = 0; s < _BatchSize; s++)
+            gradB += _NodeValues[s * _NumOut + nodeOut];
+        _CostGradientB[nodeOut] += gradB;
+    }
+}
+
+// One thread per weight index (also handles biases when index < numOut).
+// Applies momentum + L2 regularization, then zeros the gradient accumulators.
+[numthreads(64, 1, 1)]
+void ApplyGradients(uint3 id : SV_DispatchThreadID)
+{
+    int   i        = (int)id.x;
+    float scaledLR = _LearnRate / (float)_BatchSize;
+
+    if (i < _NumIn * _NumOut)
+    {
+        float decay = 1.0 - _Regularization * scaledLR;
+        float vel   = _WeightVelocities[i] * _Momentum - _CostGradientW[i] * scaledLR;
+        _WeightVelocities[i] = vel;
+        _Weights[i]          = _Weights[i] * decay + vel;
+        _CostGradientW[i]    = 0.0;
+    }
+
+    if (i < _NumOut)
+    {
+        float vel      = _BiasVelocities[i] * _Momentum - _CostGradientB[i] * scaledLR;
+        _BiasVelocities[i] = vel;
+        _Biases[i]         += vel;
+        _CostGradientB[i]  = 0.0;
+    }
+}
